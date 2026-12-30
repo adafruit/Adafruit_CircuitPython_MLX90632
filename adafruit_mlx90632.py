@@ -143,7 +143,6 @@ class MLX90632:
         self.reset()
         self.mode = MODE_CONTINUOUS
         self.measurement_select = MEDICAL
-        self.refresh_rate = REFRESH_2HZ
         self.reset_data_ready()
 
     def _read_register16(self, register: int) -> int:
@@ -249,6 +248,9 @@ class MLX90632:
         - REFRESH_16HZ (5): 16 Hz
         - REFRESH_32HZ (6): 32 Hz
         - REFRESH_64HZ (7): 64 Hz
+
+        The refresh rate is stored in EEPROM, so it is kept after power off.
+        The factory default is REFRESH_2HZ.
         """
         return self._read_bits(_REG_EE_MEAS_1, 3, 8)
 
@@ -256,8 +258,22 @@ class MLX90632:
     def refresh_rate(self, value: int) -> None:
         if not 0 <= value <= 7:
             raise ValueError("Invalid refresh rate")
-        self._write_bits(_REG_EE_MEAS_1, 3, 8, value)
-        self._write_bits(_REG_EE_MEAS_2, 3, 8, value)
+        updates = []
+        for register in (_REG_EE_MEAS_1, _REG_EE_MEAS_2):
+            old = self._read_register16(register)
+            new = (old & ~0x0700) | (value << 8)
+            if new != old:
+                updates.append((register, new))
+        if not updates:
+            return
+        # EEPROM must not be written while the device is measuring
+        old_mode = self.mode
+        self.mode = MODE_HALT
+        try:
+            for register, new in updates:
+                self._write_eeprom(register, new)
+        finally:
+            self.mode = old_mode
 
     @property
     def busy(self) -> bool:
@@ -296,6 +312,25 @@ class MLX90632:
         with self.i2c_device as i2c:
             i2c.write(bytes([0x30, 0x05, 0x00, 0x06]))
         time.sleep(0.001)  # Wait at least 150us
+
+    def _unlock_eeprom(self) -> None:
+        """Send the customer EEPROM unlock key. It is valid for one EEPROM write."""
+        with self.i2c_device as i2c:
+            i2c.write(bytes([0x30, 0x05, 0x55, 0x4C]))
+
+    def _write_eeprom(self, register: int, value: int) -> None:
+        """Erase an EEPROM word and write a new value. The device must be in halt mode."""
+        # The word has to be erased (written with 0x0000) before the new value
+        # is written, and each write needs its own unlock key.
+        for data in (0x0000, value):
+            self._unlock_eeprom()
+            self._write_register16(register, data)
+            time.sleep(0.005)
+            start = time.monotonic()
+            while self.eeprom_busy:
+                if time.monotonic() - start > 0.1:
+                    raise RuntimeError("Timed out waiting for the EEPROM write")
+                time.sleep(0.001)
 
     def _read_32bit_register(self, lsw_addr: int) -> int:
         """Read a 32-bit value from consecutive registers."""
